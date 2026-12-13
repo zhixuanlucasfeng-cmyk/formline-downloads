@@ -47,6 +47,7 @@ jobs:
             arch,
             electronVersion: '43.8.6',
             appVersion: '0.2.0',
+          win32metadata: { CompanyName: 'Formline' },
             prebuiltAsar: resolve('app.asar'),
             icon: resolve('formline.ico')
           });
@@ -61,4 +62,4 @@ jobs:
           zip -qr "$archive" "Formline-win32-$FORMLINE_ARCH"
           unzip -tq "$archive"
           sha256sum "$archive"
-          gh release upload v0.2.0 --repo "$GITHUB_REPOSITORY" "$archive"
+          gh release upload v0.2.0 --repo "$GITHUB_REPOSITORY" "$archive" --clobber
