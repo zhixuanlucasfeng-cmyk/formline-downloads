@@ -1,0 +1,65 @@
+name: Package Formline Windows downloads
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FORMLINE_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch and verify the existing application bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/formline"
+          cd "$RUNNER_TEMP/formline"
+          gh release download v0.3.0 --repo "$GITHUB_REPOSITORY" --pattern formline-build-input.zip
+          unzip -q formline-build-input.zip
+          sha256sum --check app.asar.sha256
+      - name: Assemble and verify the Windows ZIP
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/formline"
+          npm install --no-audit --no-fund --save-exact @electron/packager@20.3.1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { resolve } from 'node:path';
+          import { packager } from '@electron/packager';
+
+          const arch = process.env.FORMLINE_ARCH;
+          const [folder] = await packager({
+            dir: process.cwd(),
+            name: 'Formline',
+            out: 'bundle',
+            platform: 'win32',
+            arch,
+            electronVersion: '43.8.6',
+            appVersion: '0.3.0',
+          win32metadata: { CompanyName: 'Formline' },
+            prebuiltAsar: resolve('app.asar'),
+            icon: resolve('formline.ico')
+          });
+          assert.deepEqual(await readFile(folder + '/resources/app.asar'), await readFile('app.asar'));
+          const executable = await readFile(folder + '/Formline.exe');
+          const pe = executable.readUInt32LE(0x3c);
+          assert.equal(executable.toString('hex', pe, pe + 4), '50450000');
+          assert.equal(executable.readUInt16LE(pe + 4), arch === 'x64' ? 0x8664 : 0xaa64);
+          JS
+          archive="Formline-0.3.0-Windows-$FORMLINE_ARCH.zip"
+          cd bundle
+          zip -qr "$archive" "Formline-win32-$FORMLINE_ARCH"
+          unzip -tq "$archive"
+          sha256sum "$archive"
+          gh release upload v0.3.0 --repo "$GITHUB_REPOSITORY" "$archive"
