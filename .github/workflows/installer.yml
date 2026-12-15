@@ -1,0 +1,89 @@
+name: Build and verify Formline Setup
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Inno Setup and the two Formline applications
+        shell: pwsh
+        working-directory: installer
+        run: |
+          function Get-VerifiedFile($url, $file, $digest) {
+            Invoke-WebRequest -Uri $url -OutFile $file
+            if ((Get-FileHash $file).Hash -ne $digest) { throw "Checksum mismatch for $file" }
+          }
+          $inno = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x86.exe'
+          Get-VerifiedFile $inno 'inno.exe' '03446e46f5da932e408881168c01afc59cc667cb5bc927d839c5526ace5cc0d3'
+          $install = Start-Process .\inno.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=C:\Inno' -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Inno Setup installation failed: $($install.ExitCode)" }
+          $download = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.3.0"
+          $hashes = @{
+            x64 = '555c7269356e4beac7a9929c21b3f093382d256d0712804efd59ecaf89713fee'
+            arm64 = '7a537a9b5f40571862e2ac5fc1c0f86a329ae79e71ce15056e332df8e8bb4252'
+          }
+          foreach ($arch in $hashes.Keys) {
+            $file = "Formline-0.3.0-Windows-$arch.zip"
+            Get-VerifiedFile "$download/$file" $file $hashes[$arch]
+            Expand-Archive -Path $file -DestinationPath .
+            $asar = Get-FileHash "Formline-win32-$arch\resources\app.asar"
+            if ($asar.Hash -ne '0a9153a6b8c62d65b76bd3e307a7ec9af00ba0cd05e20580087401c837729a04') {
+              throw "Unexpected Formline application for $arch"
+            }
+          }
+      - name: Compile the offline installer
+        working-directory: installer
+        run: C:\Inno\ISCC.exe /Qp /DAppVersion=0.3.0 Formline.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: installer/out/Formline-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+      - name: Verify native install, desktop launch, reinstall and uninstall
+        shell: pwsh
+        run: .\installer\check.ps1 -Installer "$PWD\Formline-Setup.exe"
+
+  stage:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-setup
+      - name: Upload the tested binary to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=v0.3.0-setup.1
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          sha256sum Formline-Setup.exe
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" Formline-Setup.exe
