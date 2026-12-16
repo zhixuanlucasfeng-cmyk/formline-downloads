@@ -6,14 +6,117 @@ permissions:
   contents: read
 
 jobs:
+  package:
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Windows, platform: win32, arch: x64, runner: ubuntu-24.04 }
+          - { system: Windows, platform: win32, arch: arm64, runner: ubuntu-24.04 }
+          - { system: macOS, platform: darwin, arch: x64, runner: macos-15 }
+          - { system: macOS, platform: darwin, arch: arm64, runner: macos-15 }
+    env:
+      FORMLINE_PLATFORM: ${{ matrix.platform }}
+      FORMLINE_ARCH: ${{ matrix.arch }}
+      FORMLINE_SYSTEM: ${{ matrix.system }}
+      FORMLINE_ASAR_SHA256: '00a3b2149c33084773b62bb88fe1ffa3e782fa95dfcb7ab12b17dc94a612f035'
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Fetch and verify the release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/formline"
+          cd "$RUNNER_TEMP/formline"
+          test "$(gh release view v0.3.1 --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release download v0.3.1 --repo "$GITHUB_REPOSITORY" --pattern formline-build-input.zip
+          echo '87307a98d772d7c63f57719604fa756ca68474dfc722c1b893cf74bd3e6bf545  formline-build-input.zip' | shasum -a 256 -c
+          unzip -q formline-build-input.zip
+          printf '%s  app.asar\n' "$FORMLINE_ASAR_SHA256" | shasum -a 256 -c
+      - name: Package and verify the desktop app
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/formline"
+          npm install --no-audit --no-fund --save-exact @electron/packager@20.3.1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { resolve } from 'node:path';
+          import { packager } from '@electron/packager';
+
+          const platform = process.env.FORMLINE_PLATFORM;
+          const arch = process.env.FORMLINE_ARCH;
+          const mac = platform === 'darwin';
+          const [folder] = await packager({
+            dir: process.cwd(), name: 'Formline',
+            out: 'bundle', platform, arch,
+            electronVersion: '43.8.6', appVersion: '0.3.1',
+            prebuiltAsar: resolve('app.asar'),
+            icon: resolve(mac ? 'formline.icns' : 'formline.ico'),
+            ...(mac ? { appBundleId: 'app.formline.editor', darwinDarkModeSupport: true }
+              : { win32metadata: { CompanyName: 'Formline' } })
+          });
+          const target = mac ? folder + '/Formline.app/Contents' : folder;
+          assert.deepEqual(await readFile(target + (mac ? '/Resources/app.asar' : '/resources/app.asar')), await readFile('app.asar'));
+          const executable = await readFile(target + (mac ? '/MacOS/Formline' : '/Formline.exe'));
+          if (mac) {
+            assert.equal(executable.readUInt32LE(0), 0xfeedfacf);
+            assert.equal(executable.readUInt32LE(4), arch === 'x64' ? 0x1000007 : 0x100000c);
+          } else {
+            const header = executable.readUInt32LE(0x3c);
+            assert.equal(executable.toString('hex', header, header + 4), '50450000');
+            assert.equal(executable.readUInt16LE(header + 4), arch === 'x64' ? 0x8664 : 0xaa64);
+          }
+          JS
+          archive="Formline-$FORMLINE_SYSTEM-$FORMLINE_ARCH.zip"
+          cd bundle
+          if [[ "$FORMLINE_PLATFORM" == darwin ]]; then
+            app="Formline-darwin-$FORMLINE_ARCH/Formline.app"
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict "$app"
+            test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 0.3.1
+            ditto -c -k --keepParent "$app" "$archive"
+          else
+            zip -qr "$archive" "Formline-win32-$FORMLINE_ARCH"
+          fi
+          unzip -tq "$archive"
+          shasum -a 256 "$archive"
+      - name: Stage the verified Mac application
+        if: matrix.platform == 'darwin'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/formline/bundle"
+          gh release upload v0.3.1 --repo "$GITHUB_REPOSITORY" "Formline-macOS-$FORMLINE_ARCH.zip"
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'win32'
+        with:
+          name: windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/formline/bundle/Formline-Windows-*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: package
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Fetch and verify Inno Setup and the two Formline applications
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*64
+          merge-multiple: true
+          path: installer
+      - name: Verify the two Formline applications and install Inno Setup
         shell: pwsh
         working-directory: installer
         run: |
@@ -25,23 +128,16 @@ jobs:
           Get-VerifiedFile $inno 'inno.exe' '03446e46f5da932e408881168c01afc59cc667cb5bc927d839c5526ace5cc0d3'
           $install = Start-Process .\inno.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=C:\Inno' -PassThru -Wait
           if ($install.ExitCode -ne 0) { throw "Inno Setup installation failed: $($install.ExitCode)" }
-          $download = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.3.0"
-          $hashes = @{
-            x64 = '555c7269356e4beac7a9929c21b3f093382d256d0712804efd59ecaf89713fee'
-            arm64 = '7a537a9b5f40571862e2ac5fc1c0f86a329ae79e71ce15056e332df8e8bb4252'
-          }
-          foreach ($arch in $hashes.Keys) {
-            $file = "Formline-0.3.0-Windows-$arch.zip"
-            Get-VerifiedFile "$download/$file" $file $hashes[$arch]
-            Expand-Archive -Path $file -DestinationPath .
+          foreach ($arch in @('x64','arm64')) {
+            Expand-Archive -Path "Formline-Windows-$arch.zip" -DestinationPath .
             $asar = Get-FileHash "Formline-win32-$arch\resources\app.asar"
-            if ($asar.Hash -ne '0a9153a6b8c62d65b76bd3e307a7ec9af00ba0cd05e20580087401c837729a04') {
+            if ($asar.Hash -ne '00a3b2149c33084773b62bb88fe1ffa3e782fa95dfcb7ab12b17dc94a612f035') {
               throw "Unexpected Formline application for $arch"
             }
           }
       - name: Compile the offline installer
         working-directory: installer
-        run: C:\Inno\ISCC.exe /Qp /DAppVersion=0.3.0 Formline.iss
+        run: C:\Inno\ISCC.exe /Qp /DAppVersion=0.3.1 Formline.iss
       - uses: actions/upload-artifact@v4
         with:
           name: windows-setup
@@ -83,7 +179,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag=v0.3.0-setup.1
+          tag=v0.3.1
           test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           sha256sum Formline-Setup.exe
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" Formline-Setup.exe
