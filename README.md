@@ -6,7 +6,9 @@
 
 支持 64 位 Windows 10 和 11，安装和使用均可离线完成。当前预览版未签名，Windows 可能提示未知发布者。
 
-[macOS 下载与使用说明](https://github.com/zhixuanlucasfeng-cmyk/formline-downloads/releases/latest)
+**macOS**　[Apple 芯片（M 系列）](https://github.com/zhixuanlucasfeng-cmyk/formline-downloads/releases/latest/download/Formline-macOS-arm64.zip) · [Intel 芯片](https://github.com/zhixuanlucasfeng-cmyk/formline-downloads/releases/latest/download/Formline-macOS-x64.zip)
+
+解压后将 Formline.app 拖到「应用程序」。macOS 版尚未经过 Apple 公证。[最新版本和使用说明](https://github.com/zhixuanlucasfeng-cmyk/formline-downloads/releases/latest)
 
 ### 在 PDF 上讲题
 
